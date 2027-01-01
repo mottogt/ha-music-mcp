@@ -1,8 +1,7 @@
 """Voice-aware selection for the existing MCP play tool. No playback side effects."""
-import json
+import os
 import re
 import unicodedata
-from pathlib import Path
 from .search import MediaItem, filter_by_providers, filter_by_source, pick_best, search_and_pick
 
 
@@ -12,10 +11,7 @@ def target_name(request, default, players):
     key = request.strip().casefold()
     if any(key in (p.name.casefold(), p.player_id.casefold()) for p in players):
         return request
-    try:
-        aliases = json.loads(Path('/data/options.json').read_text()).get('default_player_aliases') or ''
-    except FileNotFoundError:
-        return request
+    aliases = os.getenv('DEFAULT_PLAYER_ALIASES', '')
     if default and key and key in {a.strip().casefold() for a in aliases.split(',')}:
         return default
     return request

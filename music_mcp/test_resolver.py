@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from music_assistant_mcp.tools import playback
 from music_assistant_mcp.resolver import resolve_media, target_name
-from music_assistant_mcp.search import filter_by_source, MediaItem
+from music_assistant_mcp.search import filter_by_source
 
 class ResolverTests(unittest.IsolatedAsyncioTestCase):
     async def test_artist_recovery(self):
@@ -23,6 +23,6 @@ class ResolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await resolve_media(client, 'Sample by Someone Else', ['track']), (None, []))
 
     def test_alias(self):
-        with patch('pathlib.Path.read_text', return_value='{"default_player_aliases":"Room, Room Speaker"}'):
+        with patch.dict('os.environ', DEFAULT_PLAYER_ALIASES='Room, Room Speaker'):
             self.assertEqual(target_name('room speaker','abc',[]),'abc')
             self.assertEqual(target_name('other','abc',[]),'other')
