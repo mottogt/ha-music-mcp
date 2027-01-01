@@ -1,0 +1,26 @@
+name: Music Assistant MCP Bridge
+slug: music_mcp
+version: "0.1.0"
+description: Unofficial authenticated MCP bridge for an existing Music Assistant server
+url: https://github.com/mottogt/ha-music-mcp
+arch: [amd64]
+startup: application
+boot: manual
+hassio_api: true
+hassio_role: default
+discovery: [mcp]
+ports:
+  8005/tcp: null
+ports_description:
+  8005/tcp: Optional external MCP port; leave disabled for internal discovery
+options:
+  ma_server_url: "http://homeassistant:8095"
+  ma_token: ""
+  default_player_name: ""
+  source_priority: spotify
+schema:
+  ma_server_url: str
+  ma_token: password
+  default_player_name: str
+  source_priority: str
+  mcp_bearer_token: password?
