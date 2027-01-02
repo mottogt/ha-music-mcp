@@ -1,13 +1,31 @@
-#!/app/.venv/bin/python
-"""Additional tools on the pinned upstream server. No separate credentials."""
-import asyncio
-import re
-import unicodedata
+import asyncio, inspect, json, re, sys, unicodedata
+from collections import OrderedDict
+from contextlib import suppress
+from time import monotonic
 from typing import Literal
 from music_assistant_mcp import server
 from music_assistant_mcp.config import settings
 from music_assistant_mcp.ma_client import get_client
 from music_assistant_mcp.players import resolve_player
+
+lock = asyncio.Lock()
+cache = OrderedDict()
+
+class Timing:
+    def __init__(self, tool):
+        self.start = monotonic()
+        self.data = dict(tool=tool)
+
+    async def measure(self, stage, coro):
+        start = monotonic()
+        try:
+            return await coro
+        finally:
+            self.data[stage+'_ms'] = round((monotonic()-start)*1000, 1)
+
+    def finish(self, result):
+        self.data.update(total_ms=round((monotonic()-self.start)*1000,1), status=result.get('status','error'), verified=result.get('verified'))
+        print('voice_metrics', json.dumps(self.data), file=sys.stderr, flush=True)
 
 
 def norm(s):
@@ -36,75 +54,131 @@ def choose(rows, title, artist):
     return min(matches, key=lambda pair: pair[0])[1] if matches else None
 
 
-async def lookup(client, title, artist):
+def key(title, artist):
+    return title.strip().casefold(), artist.strip().casefold()
+
+
+async def lookup(client, title, artist, timing=None):
     if not all(0 < len(s) <= 160 and norm(s) for s in (title, artist)):
         return None
+    k = key(title, artist)
+    expires, row = cache.pop(k, (0,None))
+    if timing:
+        timing.data['cache_hit'] = expires > monotonic()
+    if expires > monotonic():
+        cache[k] = expires, row
+        return row
     for query in (f'{title} {artist}', title):
         raw = await client.send('music/search', search_query=query, media_types=['track'], limit=25)
         hit = choose((raw or {}).get('tracks') or [], title, artist)
         if hit:
+            cache[k] = monotonic()+300, hit
+            if len(cache)>128:
+                cache.popitem(last=False)
             return hit
     return None
 
 
 def describe(hit):
     if not hit:
-        return {'status': 'no_exact_match'}
-    return {'status': 'matched', 'title': hit['name'], 'artist': ', '.join(x['name'] for x in hit['artists'] if isinstance(x, dict) and x.get('name')), 'version': hit.get('version') or '', 'provider': hit['uri'].split('://')[0].split('--')[0]}
+        return {'status':'no_exact_match'}
+    return dict(status='matched',title=hit['name'],artist=', '.join(x['name'] for x in hit['artists'] if isinstance(x,dict) and x.get('name')),version=hit.get('version') or '',provider=hit['uri'].split('://')[0].split('--')[0])
+
+
+async def snapshot(client, player):
+    return next((q for q in await client.send('player_queues/all') if q.get('queue_id')==player), {})
+
+
+async def execute(client, player, command, args, check, timing, timeout=6):
+    conn = await client._ensure_connected()
+    signal = asyncio.Event()
+    def notify(event):
+        if str(getattr(event,'object_id','')) == str(player):
+            signal.set()
+    unsubscribe = None
+    timing.data['events'] = 0
+    try:
+        with suppress(Exception):
+            unsubscribe = conn.subscribe(notify)
+            if inspect.isawaitable(unsubscribe):
+                unsubscribe = await unsubscribe
+        timing.data['subscribed'] = callable(unsubscribe)
+        # A transport failure may follow a successful mutation: never replay it.
+        await timing.measure('submit', asyncio.wait_for(conn.send_command(command,queue_id=player,**args),15))
+        async def verify():
+            async with asyncio.timeout(timeout):
+                while True:
+                    signal.clear()
+                    q = await snapshot(client,player)
+                    if await check(q):
+                        return q
+                    try:
+                        await asyncio.wait_for(signal.wait(),.30)
+                        timing.data['events'] += 1
+                        await asyncio.sleep(.02)
+                    except TimeoutError:
+                        pass
+        return await timing.measure('verify',verify())
+    except Exception as exc:
+        timing.data['failure'] = type(exc).__name__
+        return None
+    finally:
+        if callable(unsubscribe):
+            with suppress(Exception):
+                value = unsubscribe()
+                if inspect.isawaitable(value):
+                    await value
 
 
 @server.mcp.tool()
 async def find_song(title: str, artist: str) -> dict:
-    """Read-only exact track lookup, no playback or queue changes."""
-    return describe(await lookup(await get_client(), title, artist))
-
-
-async def submit(title, artist, option):
-    client = await get_client()
-    hit = await lookup(client, title, artist)
-    result = describe(hit)
-    if not hit:
-        return result
-    player = await resolve_player(client, None)
-    # Avoid the upstream wrapper's automatic retry for non-idempotent commands.
-    connection = await client._ensure_connected()
+    """Read-only exact song lookup, no playback."""
+    t = Timing('find_song')
+    result = {}
     try:
-        await asyncio.wait_for(connection.send_command('player_queues/play_media', queue_id=player.player_id, media=hit['uri'], option=option), 15)
-    except Exception:
-        return {'status':'outcome_unknown', 'retry':False}
-    result.update(status='requested', option=option, verified=False)
-    for delay in (0, .4, .8, 1.2):
-        await asyncio.sleep(delay)
-        try:
-            queues = await asyncio.wait_for(client.send('player_queues/all'), 3)
-            q = next(q for q in queues if q['queue_id'] == player.player_id)
-            if option == 'add':
-                items = await asyncio.wait_for(client.send('player_queues/items', queue_id=player.player_id, offset=max(0,int(q['items'])-1), limit=1), 3)
-                item = items[0] if items else {}
+        result = describe(await t.measure('search',lookup(await get_client(),title,artist,t)))
+        return result
+    finally:
+        t.finish(result)
+
+
+async def submit(title,artist,option):
+    t = Timing('play_song' if option=='replace' else 'queue_song')
+    result = {'status':'outcome_unknown','verified':False,'retry':False}
+    try:
+        async with lock:
+            client = await get_client()
+            hit = await t.measure('search',lookup(client,title,artist,t))
+            if not hit:
+                result.update(status='no_exact_match')
+                return result
+            p = await t.measure('player',resolve_player(client,None))
+            async def check(q):
+                if option=='add':
+                    rows=await client.send('player_queues/items',queue_id=p.player_id,offset=max(0,int(q['items'])-1),limit=1)
+                    item=rows[0] if rows else {}
+                else:
+                    item=q.get('next_item' if option=='next' else 'current_item') or {}
+                return (item.get('media_item') or {}).get('uri')==hit['uri'] and (option!='replace' or (q.get('active') and q.get('state')=='playing'))
+            q=await execute(client,p.player_id,'player_queues/play_media',dict(media=hit['uri'],option=option),check,t)
+            if q:
+                result=dict(status='playing' if option=='replace' else 'queued',verified=True,title=hit['name'],artist=describe(hit)['artist'])
             else:
-                item = q.get('next_item' if option == 'next' else 'current_item') or {}
-            media = item.get('media_item') or {}
-            if media.get('uri') == hit['uri'] and (option != 'replace' or (q.get('active') and q.get('state') == 'playing')):
-                result.update(verified=True, status='playing' if option == 'replace' else 'queued')
-                break
-        except Exception:
-            break
-    return result
+                cache.pop(key(title,artist),None)
+            return result
+    finally:
+        t.finish(result)
 
 
 @server.mcp.tool()
 async def play_song(title: str, artist: str) -> dict:
-    """Play a named song by its artist now on default speaker, replacing queue. Not for queueing."""
-    return await submit(title, artist, 'replace')
+    """Play exact song now on default speaker, replacing queue."""
+    return await submit(title,artist,'replace')
 
 
 @server.mcp.tool()
 async def queue_song(title: str, artist: str, position: Literal['next','add']='next') -> dict:
-    """Queue an exact track on default speaker. next inserts next; add appends. Never replaces."""
-    if position not in ('next', 'add'):
+    """Insert exact song next or append (add), never replace."""
+    if position not in ('next','add'):
         return {'status':'invalid_position'}
-    return await submit(title, artist, position)
-
-
-if __name__ == '__main__':
-    server.main()
+    return await submit(title,artist,position)
